@@ -5,7 +5,9 @@ description: >
   guessing from error text. Applies to these symptoms IN ANY LANGUAGE (customers
   often write in Portuguese). Three paths: (A) connectivity from a running cluster
   to a data source (timeout, DNS failure, "cannot connect", UnknownHostException,
-  Lakehouse Federation query failures); (B) storage/UC-Volume access errors —
+  Lakehouse Federation query failures, Lakeflow Connect ingestion gateway / source
+  connection failures such as INGESTION_GATEWAY_TLS_CONNECTION_FAILURE); (B)
+  storage/UC-Volume access errors —
   PERMISSION_DENIED, AbfsRestOperationException, "Request not authorized to perform
   this operation", AuthorizationFailure/403, user delegation key/SAS errors,
   Storage Blob Delegator, SELECT on a Volume or external table failing, and
@@ -286,7 +288,7 @@ Every result also carries `result["reference_doc"]` (the path doc to open) and a
 
 | Path | Covers | Reference doc |
 |---|---|---|
-| **A** | Network connectivity (timeout, DNS, cannot connect, Lakehouse Federation) | `reference/PATH_A_connectivity.md` |
+| **A** | Network connectivity (timeout, DNS, cannot connect, Lakehouse Federation, Lakeflow Connect sources) | `reference/PATH_A_connectivity.md` |
 | **B** | Storage / UC-access (PERMISSION_DENIED, 403, user delegation key, Volume/table) | `reference/PATH_B_storage.md` |
 | **C** | Cluster start / NHC / launch failure (X_NHC_, SERVICE_FAULT, "privacy settings disallow access") | `reference/PATH_C_cluster_start.md` |
 

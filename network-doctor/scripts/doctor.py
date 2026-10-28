@@ -106,6 +106,16 @@ _STORAGE_CONTEXT_SIGNS = (
     "adlgen2", "adls gen2", "adlsgen2",
 )
 
+# Lakeflow Connect source connectivity. The ingestion gateway of a DATABASE connector is a
+# classic cluster in the customer's VNet that holds the connection to the source, so these
+# are connectivity problems (Path A) even when the text also says "table" or "schema" —
+# words that would otherwise pull it into the storage path.
+_LAKEFLOW_SIGNS = (
+    "lakeflow connect", "lakeflow", "ingestion gateway", "ingestion_gateway",
+    "gateway pipeline", "metadata discovery",
+)
+_SQLSERVER_SIGNS = ("sql server", "sqlserver", "mssql", "azure sql", "ms sql")
+
 _HOST_RE = _re.compile(
     r"\b((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9])(?::(\d{2,5}))?\b",
     _re.IGNORECASE,
@@ -302,10 +312,22 @@ def _classify(problem_text):
     nhc = parse_nhc_error(problem_text or "")
     if nhc.get("is_nhc") or nhc.get("is_launch_failure"):
         return "C"
-    low = (problem_text or "").lower()
+    if _looks_like_lakeflow_source(problem_text) and not _has_explicit_storage_error(problem_text):
+        return "A"
     if _looks_like_storage_access_problem(problem_text or ""):
         return "B"
     return "A"
+
+def _looks_like_lakeflow_source(problem_text):
+    """True for a Lakeflow Connect source-connectivity problem (gateway to database)."""
+    low = (problem_text or "").lower()
+    return any(sig in low for sig in _LAKEFLOW_SIGNS)
+
+def _has_explicit_storage_error(problem_text):
+    """A verbatim storage authorization error. A Lakeflow pipeline that cannot write its
+    staging volume is a storage problem, not a source-connectivity one."""
+    low = (problem_text or "").lower()
+    return any(sig in low for sig in _STORAGE_STRONG_SIGNS + _STORAGE_DECISIVE_SIGNS)
 
 def _looks_like_storage_access_problem(problem_text):
     """Return True for UC/storage authorization failures.
@@ -1303,7 +1325,7 @@ _COMPUTE_BOTH_TOKENS = ("both", "ambos", "os dois", "as duas", "todos", "todas",
                         "serverless e classic", "classic e serverless", "either", "any")
 
 
-def _compute_question(a, storage=False):
+def _compute_question(a, storage=False, lakeflow=False):
     """Which plane — and never `both`, with the reason stated.
 
     Asked as one of two, because the two planes are two different networks and a run that
@@ -1325,6 +1347,17 @@ def _compute_question(a, storage=False):
             "covers one of them: a classic consumer reaches storage through your own VNet, a "
             "serverless one does not. If both fail, answer with the one to look at first and "
             "run a second diagnosis for the other.")}
+    if lakeflow:
+        # A hint, never an answer: the customer still picks (SKILL.md — the compute
+        # question is always asked). The plane that matters for a database connector is
+        # the gateway's, not the one the pipeline UI runs on.
+        return {"ids": ["compute_type"], "question": (
+            "Which compute is this happening on — `serverless` or `classic`? For a Lakeflow "
+            "Connect DATABASE source (SQL Server and similar) the connection to the source "
+            "is held by the ingestion gateway, which runs on CLASSIC compute in your own "
+            "VNet, so `classic` is usually the plane to check, with a running cluster on "
+            "the same subnets as the gateway. SaaS connectors (Salesforce, Workday and "
+            "similar) run on `serverless`. One diagnosis covers one plane.")}
     return {"ids": ["compute_type"], "question": (
         "Which compute is this happening on — `serverless` or `classic`? One diagnosis "
         "covers one of them, because they are different networks: classic egresses through "
@@ -1396,7 +1429,7 @@ def _all_missing_questions(s):
                                         "specific is failing and you want a general validation of "
                                         "this workspace's network path.")})
         if a.get("compute_type") not in ("serverless", "classic"):
-            qs.append(_compute_question(a))
+            qs.append(_compute_question(a, lakeflow=s.get("lakeflow")))
         if a.get("compute_type") == "classic" and "cluster_id" not in a:
             qs.append({"ids": ["cluster_id"], "question": _cluster_question(a)})
         # Topology-first for classic: with the workspace ARM id (+ a Reader SP) I can
@@ -2916,6 +2949,8 @@ _LAYER_LABEL = {
     # customer to the wrong Azure blade : the storage account was
     # correctly configured; a Deny rule on the hub firewall was dropping the traffic.
     "forced-tunnel-egress": "classic — forced-tunnel egress path (hub firewall / UDR)",
+    # The source's own TLS (SQL Server negotiates it inside TDS), not a network hop.
+    "database-source": "database source — TLS negotiated by the source",
 }
 
 # ---------------------------------------------------------------------------
@@ -3863,6 +3898,8 @@ def _ctx_for_A(s):
     a = s["answers"]
     ctx = {
         "compute_type": a.get("compute_type", "serverless"),
+        # Lakeflow Connect source problem: unlocks the lakeflow_* correlation rules.
+        "lakeflow_source": bool(s.get("lakeflow")),
         "azure_checker": None,
         "azure_sp": _sp_refs(a),
         "ncc_config": None,   # filled below when the customer provided an account_id
@@ -4966,8 +5003,13 @@ def _drive_network_doctor(problem_text="", answers=None, session_path="", base_d
                  "build": _build_fingerprint(),
                  "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
             host, port = _extract_target(problem_text)
+            s["lakeflow"] = _looks_like_lakeflow_source(problem_text)
             if s["path"] == "A" and host:
                 s["answers"]["target_host"] = host
+                if not port and any(sig in problem_text.lower() for sig in _SQLSERVER_SIGNS):
+                    # The intake otherwise defaults to 443, which on a SQL Server source
+                    # tests the wrong port and skips the TDS-aware TLS probe.
+                    port = "1433"
                 if port:
                     s["answers"]["target_port"] = port
             if s["path"] == "C":

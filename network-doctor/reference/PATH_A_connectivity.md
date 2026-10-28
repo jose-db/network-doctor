@@ -1,12 +1,19 @@
 # Path A — Network Connectivity (reference)
 
-Open this when `run_network_doctor()` classified the problem as **Path A** (connectivity from a running cluster to a data source: timeout, connection refused, DNS resolution failure, cannot connect, unreachable, Lakehouse Federation query failures). Shared machinery (Step 1 load, the driver loop, chunked flow, session resume, secret-scope walkthrough) lives in `reference/DIAGNOSTIC_MACHINERY.md` — read that for anything not specific to Path A.
+Open this when `run_network_doctor()` classified the problem as **Path A** (connectivity from a running cluster to a data source: timeout, connection refused, DNS resolution failure, cannot connect, unreachable, Lakehouse Federation query failures, Lakeflow Connect ingestion gateway / source connection failures). Shared machinery (Step 1 load, the driver loop, chunked flow, session resume, secret-scope walkthrough) lives in `reference/DIAGNOSTIC_MACHINERY.md` — read that for anything not specific to Path A.
 
 ## Path A scope
 
 **Path A: Network Connectivity** — errors mentioning timeout, connection refused, DNS resolution failure, cannot connect, unreachable (driver-owned; Steps 1-9 are the underlying machinery).
 
 `run_network_doctor` classifies the path itself — you do not pick it by hand.
+
+**LAKEFLOW CONNECT SOURCES.** Errors naming Lakeflow Connect, the ingestion gateway (`INGESTION_GATEWAY_*`, e.g. `INGESTION_GATEWAY_TLS_CONNECTION_FAILURE`) or metadata discovery are Path A, even when they also mention a table or schema; only a verbatim storage authorization error (`PERMISSION_DENIED`, `AbfsRestOperationException`, ...) keeps them on Path B. What changes:
+- **Plane.** A DATABASE connector's ingestion gateway is a classic cluster in the customer's VNet, so the compute question carries a hint toward `classic` with a cluster on the gateway's subnets. It is a hint: the customer still answers, and you still relay the question verbatim. SaaS connectors run on serverless.
+- **Port.** A SQL Server source named without a port is probed on `1433`, not the `443` default.
+- **TLS.** On `1433` the `tls` row comes from `check_db_tls`, which negotiates TLS inside TDS (PRELOGIN, then TLS records in TDS packets) and stops before LOGIN7. No database credential is needed or ever asked for. A raw handshake on `1433` fails against any SQL Server that is not configured for TDS 8.0 strict encryption, healthy or not, so never "double-check" it with an inline `ssl` probe.
+- **Diagnoses.** `db_tls_cert_untrusted` (TLS completes, certificate not trusted: supply the CA instead of `trustServerCertificate=true`; HIGH on a Lakeflow problem), `db_tls_not_offered` (source answers ENCRYPT_NOT_SUP), and `lakeflow_source_path_clean` (DNS, TCP and source TLS all verified: an unconfirmed hypothesis that the fault is past the network, in the gateway or the source's prerequisites such as change tracking / CDC). They report under the `database source` layer. A certificate re-signed by an NVA in the path stays `nva_tls_interception`.
+- **Where the probes ran matters.** A customer cluster only stands in for the gateway when it shares the gateway's subnets, NSGs and routes; `lakeflow_source_path_clean` says so, and drops to low confidence when the probes did not run on a classic cluster at all.
 
 **LAYER RULE — serverless = account Network policy egress, classic = VNet.** For a SERVERLESS problem the diagnosis lives at the account-level **Network policy** egress layer (`serverless_egress_ncc` pattern); the workspace VNet's DNS/NSG/peering checks are classic-plane and are auto-skipped. Customer-facing nomenclature: a PUBLIC destination is fixed under Account Console > Security > Network policies > **Egress** > **Egress rules** (Allowed internet destinations, Type DNS_NAME) — NOT Private Endpoints. Private Endpoint / NCC rules apply ONLY to a private-linked target (and then the target's DNS name must also be in the Egress rules). Never ask the VNet DNS-architecture question (6e) or prescribe VNet zone links for a serverless target; 6e applies to classic/both only.
 

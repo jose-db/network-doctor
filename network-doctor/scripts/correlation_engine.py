@@ -582,7 +582,9 @@ def _rule_nva_tls_interception(checks):
     routes = _find(checks, "routes")
     if not _has_status(tcp, Status.PASS):
         return None
-    if not _has_status(tls, Status.FAIL):
+    # check_db_tls reports a certificate the chain does not trust as WARN (the handshake
+    # itself completed), which is exactly what a re-signing NVA produces on 1433.
+    if not (_has_status(tls, Status.FAIL) or _db_tls_cert_untrusted(tls)):
         return None
     if routes is None or _meta(routes, "next_hop") != "VirtualAppliance":
         return None
@@ -605,6 +607,139 @@ def _rule_nva_tls_interception(checks):
             "OR install the NVA's CA certificate in the Databricks cluster truststore (init script).",
         ],
         fix_order=1,
+    )
+
+
+def _db_tls_cert_untrusted(tls):
+    """A database TLS row whose handshake completed but whose certificate did not verify."""
+    return bool(_has_status(tls, Status.WARN) and _meta(tls, "tls_mode") == "in_protocol"
+                and _meta(tls, "tls_offered") and _meta(tls, "cert_verified") is False)
+
+
+def _db_probe_location(tcp):
+    """Where the source probes ran, as a sentence fragment, and whether that is the
+    classic plane a Lakeflow ingestion gateway uses."""
+    if _meta(tcp, "execution_location") == "remote_classic_cluster":
+        return (f"from classic cluster {_meta(tcp, 'execution_cluster_id', '') or '(unknown id)'}",
+                True)
+    return "from this notebook session, not from a classic cluster", False
+
+
+def _rule_db_tls_cert_untrusted(checks, context=None):
+    """Source TLS completes in-protocol but its certificate is not trusted."""
+    tls = _find(checks, "tls")
+    if not _db_tls_cert_untrusted(tls):
+        return None
+    routes = _find(checks, "routes")
+    if routes is not None and _meta(routes, "next_hop") == "VirtualAppliance":
+        return None  # a re-signing NVA in the path: nva_tls_interception owns it
+    ctx = context or {}
+    lakeflow = bool(ctx.get("lakeflow_source"))
+    engine = {"sqlserver": "SQL Server"}.get(_meta(tls, "engine"), "database")
+    why = _meta(tls, "verify_error", "") or "certificate verification failed"
+    prescription = [
+        f"Identify the CA that issued the {engine} server certificate (self-signed, an "
+        "internal enterprise CA, or a certificate whose name does not match the hostname "
+        "used in the connection).",
+        "Supply that CA certificate to the client connection so the certificate can be "
+        "validated, instead of disabling validation (trustServerCertificate=true).",
+    ]
+    if lakeflow:
+        prescription.append(
+            "For Lakeflow Connect, set it on the Unity Catalog connection the ingestion "
+            "gateway uses, then restart the gateway so it picks up the change. Where the UI "
+            "does not expose the setting, the connections API / Databricks CLI does.")
+    prescription.append(
+        "If the hostname does not match the certificate, connect with a name the "
+        "certificate covers (its subject or a SAN entry).")
+    return Diagnosis(
+        pattern_id="db_tls_cert_untrusted",
+        title=f"{engine} Certificate Is Not Trusted",
+        severity=Severity.HIGH if lakeflow else Severity.MEDIUM,
+        confidence="high",
+        root_cause=(
+            f"The network path to the {engine} source works and the source negotiates TLS "
+            f"({_meta(tls, 'protocol', '') or 'handshake completed'}), but its certificate does "
+            f"not validate against a standard CA bundle: {why}. A client that validates "
+            "certificates, as the Lakeflow Connect ingestion gateway does, rejects the "
+            "connection at this point."
+        ),
+        evidence=[("tcp", _find(checks, "tcp").message if _find(checks, "tcp") else ""),
+                  ("tls", tls.message)],
+        prescription=prescription,
+        fix_order=1,
+        layer="database-source",
+    )
+
+
+def _rule_db_tls_not_offered(checks, context=None):
+    """The database source answers its TLS negotiation with 'not supported'."""
+    tls = _find(checks, "tls")
+    if not (_has_status(tls, Status.WARN) and _meta(tls, "tls_mode") == "in_protocol"
+            and _meta(tls, "tls_offered") is False):
+        return None
+    engine = {"sqlserver": "SQL Server"}.get(_meta(tls, "engine"), "database")
+    return Diagnosis(
+        pattern_id="db_tls_not_offered",
+        title=f"{engine} Source Does Not Offer TLS",
+        severity=Severity.MEDIUM,
+        confidence="high",
+        root_cause=(
+            f"The {engine} source is reachable, but it answered the TLS negotiation with "
+            "'encryption not supported', so every connection to it is unencrypted. A "
+            "connection configured to require encryption fails against it."
+        ),
+        evidence=[("tls", tls.message)],
+        prescription=[
+            f"Enable TLS on the {engine} instance: install a server certificate and turn on "
+            "encryption for client connections, then restart the service.",
+            "Re-run this diagnosis to confirm the source now negotiates TLS.",
+        ],
+        fix_order=2,
+        layer="database-source",
+    )
+
+
+def _rule_lakeflow_source_path_clean(checks, context=None):
+    """Lakeflow Connect source: DNS, TCP and source TLS all verified => look past the network."""
+    ctx = context or {}
+    if not ctx.get("lakeflow_source"):
+        return None
+    dns, tcp, tls = _find(checks, "dns"), _find(checks, "tcp"), _find(checks, "tls")
+    if not (_has_status(dns, Status.PASS) and _has_status(tcp, Status.PASS)
+            and _has_status(tls, Status.PASS) and _meta(tls, "tls_mode") == "in_protocol"):
+        return None
+    where, on_classic = _db_probe_location(tcp)
+    root = ("DNS, TCP and the source's own TLS negotiation all succeeded "
+            f"{where}, with the certificate and hostname verified. The network path to the "
+            "source is not what is failing.")
+    if not on_classic:
+        root += (" These probes did NOT run on the gateway's network, so they do not prove "
+                 "the gateway's subnet can reach the source.")
+    return Diagnosis(
+        pattern_id="lakeflow_source_path_clean",
+        title="Lakeflow Source Reachable — Look Past the Network",
+        severity=Severity.INFO,
+        confidence="medium" if on_classic else "low",
+        root_cause=root,
+        evidence=[("dns", dns.message), ("tcp", tcp.message), ("tls", tls.message)],
+        prescription=[
+            "Open the ingestion gateway's event log and take the exact error code and message "
+            "of the failure.",
+            "If it is a TLS error (for example INGESTION_GATEWAY_TLS_CONNECTION_FAILURE) while "
+            "this probe verified TLS from the same network, compare the gateway connection's "
+            "TLS settings with what the probe saw (protocol and certificate issuer above); if "
+            "they match, raise it with Databricks Support and attach this report.",
+            "Otherwise check the source-side prerequisites the connector needs: the "
+            "connection user's permissions, and change tracking or CDC enabled on the "
+            "database and tables being ingested.",
+        ],
+        follow_up_questions=([] if on_classic else [
+            "Re-run on classic compute with a running cluster on the same subnets as the "
+            "ingestion gateway, so the probes measure the gateway's network."]),
+        fix_order=50,
+        needs_confirmation=True,
+        layer="database-source",
     )
 
 
@@ -2096,6 +2231,9 @@ _RULES = [
     _rule_udr_blackhole_required_destination,
     _rule_internet_route_private_target,
     _rule_nva_tls_interception,
+    _rule_db_tls_cert_untrusted,
+    _rule_db_tls_not_offered,
+    _rule_lakeflow_source_path_clean,
     _rule_dns_pe_misalignment,
     _rule_dns_zone_unlinked,
     _rule_serverless_egress_ncc,
@@ -2170,6 +2308,9 @@ _PATTERN_PRECEDENCE = {
     "internet_route_private_target": 150,
     "nsg_deny": 160,
     "nva_tls_interception": 170,
+    "db_tls_cert_untrusted": 172,
+    "db_tls_not_offered": 174,
+    "lakeflow_source_path_clean": 400,
     "nva_firewall": 180,
     "peering_no_forwarding": 190,
     "peering_no_forwarding_latent": 195,
@@ -2205,6 +2346,8 @@ def _layer_for(pattern_id):
         return "storage"
     if pattern_id.startswith("nhc_") or pattern_id.startswith("launch_failure"):
         return "classic-vnet"
+    if pattern_id.startswith("db_tls_") or pattern_id.startswith("lakeflow_"):
+        return "database-source"
     if pattern_id in ("all_healthy", "nsg_pass_eliminates"):
         return ""
     # Remaining Path A connectivity patterns (dns_*, *_route, nsg_deny, nva_*,

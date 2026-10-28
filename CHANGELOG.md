@@ -22,6 +22,20 @@ Quote it if you need help with a result.
   and the diagnosis never blames an Azure object. Before, `none` produced a failed Azure read.
   If you name the cluster in your message, it is found by name; otherwise you are asked
   once for its id.
+- **Lakeflow Connect source failures are diagnosed as connectivity problems.** An ingestion
+  gateway error such as `INGESTION_GATEWAY_TLS_CONNECTION_FAILURE`, or a failed metadata
+  discovery, now runs the connectivity diagnosis even when it names a table or schema. The
+  compute question explains that a database connector's gateway runs on classic compute in
+  your VNet, and a SQL Server source named without a port is tested on 1433.
+- **SQL Server TLS is tested the way SQL Server negotiates it.** Most SQL Servers start TLS
+  inside their own protocol rather than on connect, so the plain TLS test failed against
+  them even when their TLS was healthy. On port 1433 the doctor now runs that negotiation,
+  verifies the certificate and hostname, and stops before logging in: it needs no database
+  credential and leaves no failed login on the server.
+- **Three new findings for database sources.** The source's certificate is not trusted
+  (supply the issuing CA rather than turning off certificate validation); the source does not
+  offer TLS at all; or DNS, TCP and TLS are all fine, so the fault is past the network, in the
+  gateway or the source's prerequisites such as change tracking.
 
 ### Fixed
 

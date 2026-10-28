@@ -19,7 +19,7 @@ from models import (
     status_value, unverified,
 )
 from classic_probers import (
-    check_dns, check_latency, check_local_dns_override, check_ping, check_tcp, check_tls,
+    check_db_tls, check_dns, check_latency, check_local_dns_override, check_ping, check_tcp,
     check_traceroute,
 )
 from serverless_ncc_checks import (
@@ -545,7 +545,7 @@ def _remote_probe_code(host, port, compute_type, private_link_capable):
     return (
         "import json, sys\n"
         f"sys.path.insert(0, {_SCRIPTS_DIR!r})\n"
-        "from classic_probers import (check_dns, check_tcp, check_tls, check_ping,\n"
+        "from classic_probers import (check_dns, check_tcp, check_db_tls, check_ping,\n"
         "                            check_traceroute, check_latency,\n"
         "                            check_local_dns_override)\n"
         # NOT models.results_to_dict: it drops `metadata`, and the metadata is what the
@@ -577,10 +577,16 @@ def _remote_probe_code(host, port, compute_type, private_link_capable):
         "except Exception as _e:\n"
         "    _out['_dns_error'] = str(_e)\n"
         "for _name, _fn in ((\'tcp\', lambda: check_tcp(_host, _port)),\n"
-        "                   (\'tls\', lambda: check_tls(_host, _port)),\n"
+        # check_db_tls negotiates TLS the way the source does (TDS for SQL Server on
+        # 1433) and is a plain handshake on every other port.
+        "                   (\'tls\', lambda: check_db_tls(_host, _port)),\n"
         "                   (\'ping\', lambda: check_ping(_host, compute_type=\'classic\')),\n"
         "                   (\'traceroute\', lambda: check_traceroute(_host)),\n"
         "                   (\'latency\', lambda: check_latency(_host, _port, samples=10))):\n"
+        # Same gate as _should_run locally: no handshake without a TCP connection, which
+        # would only spend the TLS timeout to produce a row the gate then discards.
+        "    if _name == 'tls' and getattr(_out.get('tcp'), 'status', None) not in ('pass', 'warn'):\n"
+        "        continue\n"
         "    try:\n"
         "        _out[_name] = _fn()\n"
         "    except Exception as _e:\n"
@@ -713,7 +719,7 @@ def _run_check(check_name, host, port, completed, context):
     elif check_name == "tcp":
         result = check_tcp(host, port)
     elif check_name == "tls":
-        result = check_tls(host, port)
+        result = check_db_tls(host, port)
     elif check_name == "traceroute":
         result = check_traceroute(host)
     elif check_name == "latency":

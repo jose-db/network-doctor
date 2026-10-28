@@ -7,6 +7,7 @@ inserted by SKILL.md Step 1). Also works exec-loaded for back-compat.
 import ipaddress as _ipaddress
 import socket
 import ssl
+import struct
 import subprocess
 import time
 
@@ -316,6 +317,208 @@ def check_tls(host, port, timeout=5.0):
             recommendation="TLS handshake failed. Check:\n1. The target supports TLS on this port\n2. TLS version compatibility (TLS 1.2+ recommended)\n3. No firewall doing deep packet inspection/SSL termination")
     except Exception as e:
         return CheckResult("TLS Handshake", target, Status.FAIL, f"TLS check failed: {e}", duration_ms=(time.time()-start)*1000)
+
+
+# SQL Server negotiates TLS INSIDE the TDS protocol (PRELOGIN, then TLS records wrapped
+# in TDS packets) unless it is configured for TDS 8.0 strict encryption, so a raw
+# wrap_socket against 1433 fails on most on-prem servers even when their TLS is healthy.
+# check_db_tls speaks just enough TDS to reach the handshake and stops there: no LOGIN7
+# packet is ever sent, so it needs no credential and leaves no failed-login entry on the
+# source. New engines plug in here and in _db_tls_session.
+DB_TLS_ENGINES = {1433: "sqlserver"}
+_DB_DISPLAY = {"sqlserver": "SQL Server"}
+
+
+class _NoTlsOffered(Exception):
+    """The source answered its protocol's TLS request with 'not supported'."""
+
+
+def db_engine_for_port(port):
+    """The database engine whose default port this is, or None."""
+    try:
+        return DB_TLS_ENGINES.get(int(port))
+    except (TypeError, ValueError):
+        return None
+
+
+def _recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError(f"source closed the connection after {len(buf)} of {n} bytes")
+        buf += chunk
+    return buf
+
+
+def _tds_packet(ptype, payload, packet_id=1):
+    # TDS header: type, status (0x01 = end of message), length (BE, incl. header),
+    # SPID, packet id, window.
+    return struct.pack(">BBHHBB", ptype, 0x01, len(payload) + 8, 0, packet_id, 0) + payload
+
+
+def _tds_read_message(sock):
+    """Read one TDS message (all packets up to end-of-message); return its payload."""
+    payload = b""
+    while True:
+        header = _recv_exact(sock, 8)
+        _ptype, status, length = struct.unpack(">BBH", header[:4])
+        if length < 8:
+            raise ConnectionError("malformed TDS packet header from source")
+        payload += _recv_exact(sock, length - 8)
+        if status & 0x01:
+            return payload
+
+
+def _tds_prelogin(sock):
+    """Send PRELOGIN (VERSION + ENCRYPTION=ENCRYPT_OFF) and return the server's
+    ENCRYPTION byte. ENCRYPT_OFF means 'client supports TLS'; the server answers
+    ON/OFF/REQ (a TLS handshake follows) or NOT_SUP (0x02, no TLS)."""
+    options_len = 5 * 2 + 1  # two option entries + terminator
+    options = struct.pack(">BHH", 0x00, options_len, 6)
+    options += struct.pack(">BHH", 0x01, options_len + 6, 1)
+    options += b"\xff"
+    data = struct.pack(">BBHH", 15, 0, 0, 0) + b"\x00"
+    sock.sendall(_tds_packet(0x12, options + data))
+    resp = _tds_read_message(sock)
+    i = 0
+    while i < len(resp) and resp[i] != 0xFF:
+        token, offset, length = struct.unpack(">BHH", resp[i:i + 5])
+        if token == 0x01 and length >= 1 and offset < len(resp):
+            return resp[offset]
+        i += 5
+    raise ConnectionError("PRELOGIN response from source has no ENCRYPTION option")
+
+
+def _tds_tls_handshake(sock, ctx, host):
+    """TLS handshake carried in TDS PRELOGIN packets (TDS 7.x). Records may span TDS
+    packets and recv boundaries, so bytes flow through memory BIOs, never the raw
+    socket."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = ctx.wrap_bio(incoming, outgoing, server_hostname=host)
+    packet_id = 1
+    while True:
+        try:
+            tls.do_handshake()
+            break
+        except ssl.SSLWantReadError:
+            pending = outgoing.read()
+            if pending:
+                sock.sendall(_tds_packet(0x12, pending, packet_id))
+                packet_id = (packet_id + 1) % 256
+            incoming.write(_tds_read_message(sock))
+    pending = outgoing.read()
+    if pending:
+        sock.sendall(_tds_packet(0x12, pending, packet_id))
+    return tls
+
+
+def _db_tls_session(host, port, engine, ctx, timeout):
+    """Open a connection, run the engine's TLS negotiation, return (tls_obj, sock).
+    Raises _NoTlsOffered when the source declines TLS."""
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        if engine == "sqlserver":
+            if _tds_prelogin(sock) == 0x02:  # ENCRYPT_NOT_SUP
+                raise _NoTlsOffered()
+            return _tds_tls_handshake(sock, ctx, host), sock
+        raise ValueError(f"unknown database engine {engine!r}")
+    except BaseException:
+        sock.close()
+        raise
+
+
+def check_db_tls(host, port, engine=None, timeout=5.0):
+    """Validate the TLS a database source actually negotiates (today: SQL Server),
+    without logging in.
+
+    PASS = handshake completed and the certificate chain + hostname verified.
+    WARN = the source offers no TLS, or TLS works but the certificate is not trusted
+           by a standard CA bundle (Lakeflow Connect then needs the CA supplied).
+    FAIL = the handshake itself could not complete.
+    """
+    start = time.time()
+    target = f"{host}:{port}"
+    engine = engine or db_engine_for_port(port)
+    if engine is None:
+        return check_tls(host, port, timeout=timeout)
+    name = _DB_DISPLAY.get(engine, engine)
+    meta = {"engine": engine, "tls_mode": "in_protocol"}
+
+    def _ctx(verify):
+        ctx = ssl.create_default_context()
+        if not verify:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        if engine == "sqlserver":
+            ctx.maximum_version = ssl.TLSVersion.TLSv1_2  # TDS 7.x carries TLS 1.2
+        return ctx
+
+    def _close(tls, sock):
+        try:
+            if isinstance(tls, ssl.SSLSocket):  # engines that wrap the socket directly
+                tls.close()
+        finally:
+            sock.close()
+
+    try:
+        tls, sock = _db_tls_session(host, port, engine, _ctx(True), timeout)
+        try:
+            cert = tls.getpeercert() or {}
+            version, cipher = tls.version(), tls.cipher()
+        finally:
+            _close(tls, sock)
+        subject = dict(x[0] for x in cert.get("subject", ()))
+        issuer = dict(x[0] for x in cert.get("issuer", ()))
+        meta.update({"tls_offered": True, "cert_verified": True, "protocol": version or "",
+                     "cipher": cipher[0] if cipher else "", "subject": subject.get("commonName", ""),
+                     "issuer": issuer.get("organizationName", "") or issuer.get("commonName", ""),
+                     "expiry": cert.get("notAfter", "")})
+        return CheckResult("TLS Handshake", target, Status.PASS,
+            f"{name} TLS OK (negotiated in-protocol) -- {version}, certificate for "
+            f"{meta['subject'] or host} issued by {meta['issuer'] or 'unknown'} verified",
+            duration_ms=(time.time() - start) * 1000, metadata=meta)
+    except _NoTlsOffered:
+        meta.update({"tls_offered": False, "cert_verified": False})
+        return CheckResult("TLS Handshake", target, Status.WARN,
+            f"{name} on {target} does not offer TLS -- connections to it are unencrypted",
+            duration_ms=(time.time() - start) * 1000, metadata=meta,
+            recommendation=f"Enable TLS on the {name} source (server certificate + encryption "
+                           "setting) so the ingestion connection is encrypted.")
+    except ssl.SSLCertVerificationError as verify_err:
+        # Retry without verification to separate "TLS broken" from "certificate not trusted".
+        meta.update({"tls_offered": True, "cert_verified": False,
+                     "verify_error": getattr(verify_err, "verify_message", "") or str(verify_err)})
+        try:
+            tls, sock = _db_tls_session(host, port, engine, _ctx(False), timeout)
+            try:
+                version = tls.version()
+            finally:
+                _close(tls, sock)
+        except Exception as e:
+            return CheckResult("TLS Handshake", target, Status.FAIL,
+                f"{name} TLS handshake failed: {e}", duration_ms=(time.time() - start) * 1000,
+                metadata=meta)
+        meta["protocol"] = version or ""
+        return CheckResult("TLS Handshake", target, Status.WARN,
+            f"{name} TLS works ({version}) but the server certificate is not trusted: "
+            f"{meta['verify_error']}", duration_ms=(time.time() - start) * 1000, metadata=meta,
+            recommendation="The source presents a certificate a standard CA bundle does not trust "
+                           "(self-signed, internal CA, or hostname mismatch). Supply the issuing CA "
+                           "certificate in the connection's TLS settings rather than disabling "
+                           "certificate validation.")
+    except ssl.SSLError as e:
+        meta.update({"tls_offered": True, "cert_verified": False})
+        return CheckResult("TLS Handshake", target, Status.FAIL,
+            f"{name} TLS handshake failed: {e}", duration_ms=(time.time() - start) * 1000,
+            metadata=meta,
+            recommendation="The source offers TLS but the handshake did not complete. Check the "
+                           "TLS versions/ciphers the source allows (TLS 1.2+), and whether a "
+                           "firewall or proxy in the path inspects or terminates TLS.")
+    except Exception as e:
+        return CheckResult("TLS Handshake", target, Status.FAIL,
+            f"{name} TLS check failed: {e}", duration_ms=(time.time() - start) * 1000,
+            metadata=meta)
 
 
 def check_traceroute(host, timeout=30):
