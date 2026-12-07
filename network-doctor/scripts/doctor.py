@@ -116,20 +116,24 @@ _LAKEFLOW_SIGNS = (
 )
 _SQLSERVER_SIGNS = ("sql server", "sqlserver", "mssql", "azure sql", "ms sql")
 _POSTGRES_SIGNS = ("postgres", "postgresql", "psql", "pgsql")
+_MYSQL_SIGNS = ("mysql", "mariadb")
 
 
 def _db_engine_from_text(problem_text):
-    """The database engine the customer named, or None. PostgreSQL is checked first:
-    "Azure Database for PostgreSQL" must not match the SQL Server sign "azure sql"."""
+    """The database engine the customer named, or None. PostgreSQL and MySQL are checked
+    before SQL Server: "Azure Database for PostgreSQL" must not match the SQL Server sign
+    "azure sql", and "MySQL server" must not match "sql server"."""
     low = (problem_text or "").lower()
     if any(sig in low for sig in _POSTGRES_SIGNS):
         return "postgresql"
+    if any(sig in low for sig in _MYSQL_SIGNS):
+        return "mysql"
     if any(sig in low for sig in _SQLSERVER_SIGNS):
         return "sqlserver"
     return None
 
 
-_DB_DEFAULT_PORT = {"postgresql": "5432", "sqlserver": "1433"}
+_DB_DEFAULT_PORT = {"postgresql": "5432", "sqlserver": "1433", "mysql": "3306"}
 
 _HOST_RE = _re.compile(
     r"\b((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9])(?::(\d{2,5}))?\b",
@@ -1368,7 +1372,7 @@ def _compute_question(a, storage=False, lakeflow=False):
         # the gateway's, not the one the pipeline UI runs on.
         return {"ids": ["compute_type"], "question": (
             "Which compute is this happening on — `serverless` or `classic`? For a Lakeflow "
-            "Connect DATABASE source (SQL Server, PostgreSQL and similar) the connection to the source "
+            "Connect DATABASE source (SQL Server, PostgreSQL, MySQL and similar) the connection to the source "
             "is held by the ingestion gateway, which runs on CLASSIC compute in your own "
             "VNet, so `classic` is usually the plane to check, with a running cluster on "
             "the same subnets as the gateway. SaaS connectors (Salesforce, Workday and "
@@ -2964,7 +2968,7 @@ _LAYER_LABEL = {
     # customer to the wrong Azure blade : the storage account was
     # correctly configured; a Deny rule on the hub firewall was dropping the traffic.
     "forced-tunnel-egress": "classic — forced-tunnel egress path (hub firewall / UDR)",
-    # The source's own TLS (negotiated inside the SQL Server / PostgreSQL protocol), not a network hop.
+    # The source's own TLS (negotiated inside the SQL Server / PostgreSQL / MySQL protocol), not a network hop.
     "database-source": "database source — TLS negotiated by the source",
 }
 

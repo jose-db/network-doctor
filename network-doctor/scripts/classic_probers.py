@@ -325,11 +325,23 @@ def check_tls(host, port, timeout=5.0):
 #   server is configured for TDS 8.0 strict encryption.
 # - PostgreSQL (5432): an 8-byte SSLRequest, a one-byte 'S'/'N' answer, then plain TLS
 #   on the same socket. (PostgreSQL 17 direct TLS still accepts SSLRequest.)
+# - MySQL / MariaDB (3306): the SERVER speaks first with a greeting whose capability flags
+#   say whether it supports TLS; the client answers with a 32-byte SSLRequest packet, then
+#   plain TLS on the same socket. A server that refuses the client sends an ERR packet
+#   instead of the greeting (host blocked, host not allowed), which is reported as such.
 # check_db_tls speaks just enough of each protocol to reach the handshake and stops there:
-# no login / StartupMessage is ever sent, so it needs no credential and leaves no
-# failed-login entry on the source. New engines plug in here and in _db_tls_session.
-DB_TLS_ENGINES = {1433: "sqlserver", 5432: "postgresql"}
-_DB_DISPLAY = {"sqlserver": "SQL Server", "postgresql": "PostgreSQL"}
+# no login / StartupMessage / HandshakeResponse is ever sent, so it needs no credential and
+# leaves no failed-login entry on the source. (MySQL does count a connection closed before
+# authentication toward max_connect_errors; a run opens at most two, and the counter
+# resets on the next successful login from that host.) New engines plug in here and in
+# _db_tls_session.
+DB_TLS_ENGINES = {1433: "sqlserver", 5432: "postgresql", 3306: "mysql"}
+_DB_DISPLAY = {"sqlserver": "SQL Server", "postgresql": "PostgreSQL", "mysql": "MySQL"}
+
+# MySQL capability flags used by the SSLRequest packet.
+_MYSQL_CLIENT_PROTOCOL_41 = 0x00000200
+_MYSQL_CLIENT_SSL = 0x00000800
+_MYSQL_CLIENT_SECURE_CONNECTION = 0x00008000
 
 # PostgreSQL SSLRequest: length 8, then the magic request code 1234 << 16 | 5679.
 _PG_SSL_REQUEST = struct.pack(">II", 8, 80877103)
@@ -337,6 +349,14 @@ _PG_SSL_REQUEST = struct.pack(">II", 8, 80877103)
 
 class _NoTlsOffered(Exception):
     """The source answered its protocol's TLS request with 'not supported'."""
+
+
+class _SourceRefused(Exception):
+    """The source refused the client before any TLS (MySQL ERR packet instead of greeting)."""
+
+    def __init__(self, code, message):
+        super().__init__(f"error {code}: {message}")
+        self.code, self.text = code, message
 
 
 def db_engine_for_port(port):
@@ -431,6 +451,48 @@ def _pg_ssl_request(sock):
     return answer
 
 
+def _mysql_read_packet(sock):
+    """One MySQL packet: 3-byte little-endian length, 1-byte sequence id, payload."""
+    header = _recv_exact(sock, 4)
+    length = header[0] | (header[1] << 8) | (header[2] << 16)
+    if length > 4096 or header[3] > 1:  # a greeting is ~100 bytes, sequence 0
+        raise ConnectionError("source's first bytes are not a MySQL packet")
+    return header[3], _recv_exact(sock, length)
+
+
+def _mysql_greeting(payload):
+    """Parse the server greeting (protocol 10). Returns {'version', 'caps'}; raises
+    _SourceRefused on an ERR packet and ConnectionError on anything that is not MySQL."""
+    if payload[:1] == b"\xff" and len(payload) >= 3:
+        code = struct.unpack("<H", payload[1:3])[0]
+        text = payload[3:]
+        if text[:1] == b"#":  # SQL state marker + 5-char state
+            text = text[6:]
+        raise _SourceRefused(code, text.decode("utf-8", "replace"))
+    if payload[:1] != b"\x0a":
+        raise ConnectionError("source did not send a MySQL protocol-10 greeting")
+    end = payload.index(b"\x00", 1)
+    version = payload[1:end].decode("ascii", "replace")
+    i = end + 1 + 4 + 8 + 1  # thread id, auth-plugin-data part 1, filler
+    caps = struct.unpack("<H", payload[i:i + 2])[0]
+    if len(payload) >= i + 2 + 1 + 2 + 2:  # charset, status, upper capability flags
+        caps |= struct.unpack("<H", payload[i + 5:i + 7])[0] << 16
+    return {"version": version, "caps": caps}
+
+
+def _mysql_ssl_request(sock):
+    """Read the greeting and, when the server supports TLS, send SSLRequest. Returns the
+    greeting dict with 'tls' set to whether the TLS handshake should follow."""
+    _seq, payload = _mysql_read_packet(sock)
+    greeting = _mysql_greeting(payload)
+    greeting["tls"] = bool(greeting["caps"] & _MYSQL_CLIENT_SSL)
+    if greeting["tls"]:
+        caps = _MYSQL_CLIENT_PROTOCOL_41 | _MYSQL_CLIENT_SSL | _MYSQL_CLIENT_SECURE_CONNECTION
+        body = struct.pack("<IIB", caps, 16 * 1024 * 1024, 45) + b"\x00" * 23  # utf8mb4
+        sock.sendall(struct.pack("<I", len(body))[:3] + b"\x01" + body)
+    return greeting
+
+
 def _db_tls_session(host, port, engine, ctx, timeout):
     """Open a connection, run the engine's TLS negotiation, return (tls_obj, sock).
     Raises _NoTlsOffered when the source declines TLS."""
@@ -444,6 +506,13 @@ def _db_tls_session(host, port, engine, ctx, timeout):
             if _pg_ssl_request(sock) != b"S":
                 raise _NoTlsOffered()
             return ctx.wrap_socket(sock, server_hostname=host), sock
+        if engine == "mysql":
+            greeting = _mysql_ssl_request(sock)
+            if not greeting["tls"]:
+                raise _NoTlsOffered(greeting["version"])
+            tls = ctx.wrap_socket(sock, server_hostname=host)
+            tls.server_version = greeting["version"]
+            return tls, sock
         raise ValueError(f"unknown database engine {engine!r}")
     except BaseException:
         sock.close()
@@ -453,12 +522,31 @@ def _db_tls_session(host, port, engine, ctx, timeout):
 def detect_db_engine(host, port, timeout=5.0):
     """Identify a database listening on a non-default port by its TLS negotiation alone.
 
-    Tries PostgreSQL's SSLRequest, then SQL Server's PRELOGIN, each on a fresh connection,
-    and returns the first engine whose protocol answers ("postgresql" / "sqlserver"), or
-    None. Neither probe sends a login, so nothing is authenticated or logged as a failed
-    login. Only an unambiguous answer counts: 'S' or 'N' to SSLRequest, a well-formed
-    PRELOGIN response with an ENCRYPTION option.
+    Listens for a MySQL greeting first (MySQL speaks first), then tries PostgreSQL's
+    SSLRequest and SQL Server's PRELOGIN, each on a fresh connection, and returns the first
+    engine whose protocol answers ("mysql" / "postgresql" / "sqlserver"), or None. Neither probe sends a login, so nothing is authenticated or logged as a failed
+    login. Only an unambiguous answer counts: a protocol-10 greeting or ERR packet, 'S' or
+    'N' to SSLRequest, a well-formed PRELOGIN response with an ENCRYPTION option.
     """
+    # MySQL speaks first, so listen before sending anything: a greeting (or an ERR packet,
+    # which is also MySQL) settles it; silence means a client-first protocol.
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(min(timeout, 1.5))
+            try:
+                _seq, payload = _mysql_read_packet(sock)
+            except socket.timeout:
+                payload = b""
+            if payload:
+                try:
+                    _mysql_greeting(payload)
+                    return "mysql"
+                except _SourceRefused:
+                    return "mysql"
+                except Exception:
+                    return None  # server-first, but not MySQL: not a database we know
+    except Exception:
+        pass
     for engine in ("postgresql", "sqlserver"):
         try:
             with socket.create_connection((host, port), timeout=timeout) as sock:
@@ -479,6 +567,19 @@ def _not_reachable(result):
     msg = (result.message or "").lower()
     return any(k in msg for k in ("timed out", "refused", "no route", "unreachable",
                                   "name or service not known", "nodename nor servname"))
+
+
+# MySQL ERR codes a server sends INSTEAD of its greeting: the client's address is the problem.
+_MYSQL_REFUSAL_HINTS = {
+    1129: ("The source has blocked this client's host after too many interrupted connection "
+           "attempts (max_connect_errors). Unblock it with FLUSH HOSTS (MySQL 5.7) or "
+           "TRUNCATE TABLE performance_schema.host_cache (MySQL 8), then find what keeps "
+           "opening and dropping connections; raise max_connect_errors if that is expected."),
+    1130: ("No MySQL account matches this client's host. Grant the connection user access "
+           "from the gateway subnet (CREATE USER 'user'@'10.x.%' / a matching host pattern), "
+           "or check that traffic is not arriving from an unexpected NAT address."),
+    1040: "The source has reached max_connections; it accepts no new connections right now.",
+}
 
 
 def check_db_tls(host, port, engine=None, timeout=5.0):
@@ -538,6 +639,8 @@ def check_db_tls(host, port, engine=None, timeout=5.0):
         try:
             cert = tls.getpeercert() or {}
             version, cipher = tls.version(), tls.cipher()
+            if getattr(tls, "server_version", None):
+                meta["server_version"] = tls.server_version
         finally:
             _close(tls, sock)
         subject = dict(x[0] for x in cert.get("subject", ()))
@@ -550,7 +653,17 @@ def check_db_tls(host, port, engine=None, timeout=5.0):
             f"{name} TLS OK (negotiated in-protocol) -- {version}, certificate for "
             f"{meta['subject'] or host} issued by {meta['issuer'] or 'unknown'} verified",
             duration_ms=(time.time() - start) * 1000, metadata=meta)
-    except _NoTlsOffered:
+    except _SourceRefused as refused:
+        meta.update({"refused_code": refused.code, "refused_message": refused.text})
+        hint = _MYSQL_REFUSAL_HINTS.get(refused.code,
+            "The source rejected this client before any TLS or login; check the source's "
+            "own access rules for the client's address.")
+        return CheckResult("TLS Handshake", target, Status.FAIL,
+            f"{name} refused the connection before TLS -- {refused}",
+            duration_ms=(time.time() - start) * 1000, metadata=meta, recommendation=hint)
+    except _NoTlsOffered as no_tls:
+        if no_tls.args:
+            meta["server_version"] = no_tls.args[0]
         meta.update({"tls_offered": False, "cert_verified": False})
         return CheckResult("TLS Handshake", target, Status.WARN,
             f"{name} on {target} does not offer TLS -- connections to it are unencrypted",

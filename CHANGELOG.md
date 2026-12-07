@@ -27,7 +27,7 @@ Quote it if you need help with a result.
   discovery, now runs the connectivity diagnosis even when it names a table or schema. The
   compute question explains that a database connector's gateway runs on classic compute in
   your VNet, and a SQL Server source named without a port is tested on 1433 (PostgreSQL on
-  5432).
+  5432, MySQL on 3306).
 - **SQL Server TLS is tested the way SQL Server negotiates it.** Most SQL Servers start TLS
   inside their own protocol rather than on connect, so the plain TLS test failed against
   them even when their TLS was healthy. On port 1433 the doctor now runs that negotiation,
@@ -39,13 +39,18 @@ Quote it if you need help with a result.
   certificate and hostname, and stops before the startup message: no credential needed, no
   failed login. A server that refuses TLS is reported as not offering it. Azure Database for
   PostgreSQL hosts map to the `postgresqlServer` private endpoint sub-resource.
+- **MySQL and MariaDB TLS is tested the way MySQL negotiates it.** On port 3306 the doctor
+  reads the server's greeting, asks for TLS, verifies the certificate and hostname, and
+  stops before logging in. The report includes the server version. When the server refuses
+  the client before TLS (host blocked after too many connection errors, host not allowed,
+  too many connections), a new finding names the error and the fix on the source.
 - **Database sources on custom ports.** When the problem names the database ("postgres",
-  "SQL Server"), a source on a non-default port, such as PostgreSQL behind PgBouncer on 6432,
+  "MySQL", "SQL Server"), a source on a non-default port, such as PostgreSQL behind PgBouncer on 6432,
   gets the same in-protocol TLS test, on the cluster as well as locally. When it names none
   and the plain TLS test fails on a port that accepted the connection, the doctor asks the
-  port whether it speaks PostgreSQL or SQL Server and, if it does, reports that database's
+  port whether it speaks MySQL, PostgreSQL or SQL Server and, if it does, reports that database's
   real TLS result instead of a false failure.
-- **Three new findings for database sources.** The source's certificate is not trusted
+- **New findings for database sources.** The source's certificate is not trusted
   (supply the issuing CA rather than turning off certificate validation); the source does not
   offer TLS at all; or DNS, TCP and TLS are all fine, so the fault is past the network, in the
   gateway or the source's prerequisites such as change tracking.

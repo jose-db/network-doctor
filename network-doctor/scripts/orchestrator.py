@@ -579,7 +579,7 @@ def _remote_probe_code(host, port, compute_type, private_link_capable, db_engine
         "    _out['_dns_error'] = str(_e)\n"
         "for _name, _fn in ((\'tcp\', lambda: check_tcp(_host, _port)),\n"
         # check_db_tls negotiates TLS the way the source does (TDS for SQL Server on
-        # 1433, SSLRequest for PostgreSQL on 5432, or the engine the customer named on a
+        # 1433, SSLRequest for PostgreSQL on 5432 and MySQL on 3306, or the engine named on a
         # custom port) and identifies the protocol when a plain handshake fails.
         "                   (\'tls\', lambda: check_db_tls(_host, _port, engine=_engine)),\n"
         "                   (\'ping\', lambda: check_ping(_host, compute_type=\'classic\')),\n"

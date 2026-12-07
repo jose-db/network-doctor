@@ -586,6 +586,8 @@ def _rule_nva_tls_interception(checks):
     # itself completed), which is exactly what a re-signing NVA produces on 1433 / 5432.
     if not (_has_status(tls, Status.FAIL) or _db_tls_cert_untrusted(tls)):
         return None
+    if _meta(tls, "refused_code"):
+        return None  # the source refused the client before TLS: db_source_refused_client
     if routes is None or _meta(routes, "next_hop") != "VirtualAppliance":
         return None
     nva_ip = _meta(routes, "next_hop_ip", "unknown")
@@ -616,15 +618,20 @@ def _db_tls_cert_untrusted(tls):
                 and _meta(tls, "tls_offered") and _meta(tls, "cert_verified") is False)
 
 
-_DB_ENGINE_NAMES = {"sqlserver": "SQL Server", "postgresql": "PostgreSQL"}
+_DB_ENGINE_NAMES = {"sqlserver": "SQL Server", "postgresql": "PostgreSQL", "mysql": "MySQL"}
 # The client-side setting that turns certificate validation off, per engine: what a
 # customer is tempted to set, and what the prescription steers them away from.
 _DB_NO_VERIFY_SETTING = {"sqlserver": "trustServerCertificate=true",
-                         "postgresql": "sslmode=require; use sslmode=verify-full"}
+                         "postgresql": "sslmode=require; use sslmode=verify-full",
+                         "mysql": "sslMode=REQUIRED; use sslMode=VERIFY_IDENTITY"}
 _DB_ENABLE_TLS_STEP = {
     "postgresql": "Enable TLS on the PostgreSQL server: set ssl = on in postgresql.conf "
                   "with ssl_cert_file / ssl_key_file pointing at the server certificate, "
                   "then reload the configuration.",
+    "mysql": "Enable TLS on the MySQL server: set ssl_ca, ssl_cert and ssl_key in my.cnf "
+             "(and require_secure_transport = ON to refuse unencrypted clients), then "
+             "restart mysqld. On Azure Database for MySQL, TLS is on unless the "
+             "require_secure_transport server parameter was turned OFF.",
 }
 
 
@@ -635,6 +642,10 @@ _DB_SOURCE_PREREQS = {
                   "max_replication_slots / max_wal_senders), a connection user with the "
                   "REPLICATION attribute and SELECT on the tables being ingested, and "
                   "pg_hba.conf entries that admit the gateway's subnet.",
+    "mysql": "binary logging with binlog_format = ROW and binlog_row_image = FULL, enough "
+             "binlog retention for the gateway to catch up, and a connection user with "
+             "REPLICATION SLAVE, REPLICATION CLIENT and SELECT, defined for a host pattern "
+             "that matches the gateway's subnet.",
 }
 
 
@@ -725,6 +736,50 @@ def _rule_db_tls_not_offered(checks, context=None):
             "Re-run this diagnosis to confirm the source now negotiates TLS.",
         ],
         fix_order=2,
+        layer="database-source",
+    )
+
+
+def _rule_db_source_refused_client(checks, context=None):
+    """The database source answered the connection with an error instead of its greeting
+    (MySQL ERR packet): it is reachable, and it is refusing THIS client by address."""
+    tls = _find(checks, "tls")
+    if not (_has_status(tls, Status.FAIL) and _meta(tls, "refused_code")):
+        return None
+    engine = _db_engine_name(tls)
+    code = _meta(tls, "refused_code")
+    titles = {1129: f"{engine} Has Blocked the Client Host",
+              1130: f"{engine} Does Not Allow Connections From the Client Host",
+              1040: f"{engine} Is Out of Connections"}
+    fixes = {
+        1129: ["Unblock the host on the source: FLUSH HOSTS (MySQL 5.7) or TRUNCATE TABLE "
+               "performance_schema.host_cache (MySQL 8 / Azure Database for MySQL).",
+               "Find what keeps opening connections and dropping them before login (a "
+               "health check, a misconfigured client, a load balancer probe) and stop it, or "
+               "raise max_connect_errors if that traffic is expected."],
+        1130: ["Create or alter the connection user for a host pattern that matches the "
+               "address the source sees (the gateway subnet, or the NAT / firewall address "
+               "if traffic is translated on the way).",
+               "Check the source's error log for the client address it rejected; if that is "
+               "not the gateway subnet, the path NATs and the grant must use that address."],
+        1040: ["Raise max_connections on the source or free connections; this is a capacity "
+               "limit on the source, not a network problem."],
+    }
+    _tcp = _find(checks, "tcp")
+    return Diagnosis(
+        pattern_id="db_source_refused_client",
+        title=titles.get(code, f"{engine} Refused the Client"),
+        severity=Severity.HIGH,
+        confidence="high",
+        root_cause=(
+            f"The network path to the {engine} source works, but the source refused the "
+            f"connection before TLS or login with error {code}: "
+            f"{_meta(tls, 'refused_message', '')}. Every client from this address fails the "
+            "same way, whatever its credentials or TLS settings."),
+        evidence=[("tcp", _tcp.message if _tcp else ""), ("tls", tls.message)],
+        prescription=fixes.get(code, ["Check the source's own access rules for this client's "
+                                      "address."]),
+        fix_order=1,
         layer="database-source",
     )
 
@@ -2261,6 +2316,7 @@ _RULES = [
     _rule_nva_tls_interception,
     _rule_db_tls_cert_untrusted,
     _rule_db_tls_not_offered,
+    _rule_db_source_refused_client,
     _rule_lakeflow_source_path_clean,
     _rule_dns_pe_misalignment,
     _rule_dns_zone_unlinked,
@@ -2336,6 +2392,7 @@ _PATTERN_PRECEDENCE = {
     "internet_route_private_target": 150,
     "nsg_deny": 160,
     "nva_tls_interception": 170,
+    "db_source_refused_client": 170,
     "db_tls_cert_untrusted": 172,
     "db_tls_not_offered": 174,
     "lakeflow_source_path_clean": 400,
