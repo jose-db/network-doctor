@@ -74,7 +74,7 @@ separate service to run, no infrastructure to provision, no data to move.
 
 It classifies your problem automatically, in any language, into one of three paths:
 
-- **Path A — Connectivity.** A cluster or serverless warehouse can't reach a data source: timeout, DNS failure, "cannot connect", `UnknownHostException`, Lakehouse Federation / JDBC failures, and Lakeflow Connect ingestion gateway failures to a SQL Server source (including TLS / certificate errors).
+- **Path A — Connectivity.** A cluster or serverless warehouse can't reach a data source: timeout, DNS failure, "cannot connect", `UnknownHostException`, Lakehouse Federation / JDBC failures, and Lakeflow Connect ingestion gateway failures to a SQL Server or PostgreSQL source (including TLS / certificate errors).
 - **Path B — Storage / UC access.** `PERMISSION_DENIED`, `AbfsRestOperationException`, "request not authorized", a `SELECT` on a UC Volume or external table failing — **especially** when it works on one compute type and fails on the other (that asymmetry is a network signature, not an RBAC one).
 - **Path C — Cluster start / NHC.** A VNet-injected cluster can't bootstrap: `X_NHC_*`, "Network configuration failure", "Add nodes failed", `SERVICE_FAULT` / `X_UnexpectedLaunchFailure` launch errors.
 

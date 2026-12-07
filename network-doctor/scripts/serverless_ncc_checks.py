@@ -227,6 +227,8 @@ def infer_resource_type(host, port):
         return "Microsoft.Sql/servers", "sqlServer", host_lower.split(".database.windows.net")[0].split(".")[-1]
     if ".mysql.database.azure.com" in host_lower or port == 3306:
         return "Microsoft.DBforMySQL/flexibleServers", "mysqlServer", host_lower.split(".mysql.database.azure.com")[0].split(".")[-1]
+    if ".postgres.database.azure.com" in host_lower or port == 5432:
+        return "Microsoft.DBforPostgreSQL/flexibleServers", "postgresqlServer", host_lower.split(".postgres.database.azure.com")[0].split(".")[-1]
     if ".dfs.core.windows.net" in host_lower:
         return "Microsoft.Storage/storageAccounts", "dfs", host_lower.split(".dfs.core.windows.net")[0].split(".")[-1]
     if ".blob.core.windows.net" in host_lower:

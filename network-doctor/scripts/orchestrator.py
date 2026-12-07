@@ -535,7 +535,7 @@ _REMOTE_PROBE_FAILED = "_remote_probe_error"
 _SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def _remote_probe_code(host, port, compute_type, private_link_capable):
+def _remote_probe_code(host, port, compute_type, private_link_capable, db_engine=None):
     """The snippet executed ON the customer's cluster. Returns JSON on stdout.
 
     It imports the probes from this module's own folder (`_SCRIPTS_DIR`) rather than
@@ -569,6 +569,7 @@ def _remote_probe_code(host, port, compute_type, private_link_capable):
         "    _imds = False\n"
         "_out = {}\n"
         f"_host, _port = {host!r}, {int(port)}\n"
+        f"_engine = {db_engine!r}\n"
         "try:\n"
         f"    _dns = check_dns(_host, compute_type={compute_type!r},\n"
         f"                     private_link_capable={bool(private_link_capable)})\n"
@@ -578,8 +579,9 @@ def _remote_probe_code(host, port, compute_type, private_link_capable):
         "    _out['_dns_error'] = str(_e)\n"
         "for _name, _fn in ((\'tcp\', lambda: check_tcp(_host, _port)),\n"
         # check_db_tls negotiates TLS the way the source does (TDS for SQL Server on
-        # 1433) and is a plain handshake on every other port.
-        "                   (\'tls\', lambda: check_db_tls(_host, _port)),\n"
+        # 1433, SSLRequest for PostgreSQL on 5432, or the engine the customer named on a
+        # custom port) and identifies the protocol when a plain handshake fails.
+        "                   (\'tls\', lambda: check_db_tls(_host, _port, engine=_engine)),\n"
         "                   (\'ping\', lambda: check_ping(_host, compute_type=\'classic\')),\n"
         "                   (\'traceroute\', lambda: check_traceroute(_host)),\n"
         "                   (\'latency\', lambda: check_latency(_host, _port, samples=10))):\n"
@@ -642,7 +644,7 @@ def _remote_probes(context, host, port):
         return {}
     rtype, _g, _n = infer_resource_type(host, port)
     code = _remote_probe_code(host, port, context.get("compute_type", "classic"),
-                              rtype != "unknown")
+                              rtype != "unknown", db_engine=context.get("db_engine"))
     print(f"[Doctor] Running the network probes ON classic cluster {cluster_id} — a probe "
           "measures the network of the machine that runs it, and the problem is on the "
           "classic plane.")
@@ -719,7 +721,7 @@ def _run_check(check_name, host, port, completed, context):
     elif check_name == "tcp":
         result = check_tcp(host, port)
     elif check_name == "tls":
-        result = check_db_tls(host, port)
+        result = check_db_tls(host, port, engine=context.get("db_engine"))
     elif check_name == "traceroute":
         result = check_traceroute(host)
     elif check_name == "latency":

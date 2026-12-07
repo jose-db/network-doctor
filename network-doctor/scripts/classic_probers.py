@@ -319,14 +319,20 @@ def check_tls(host, port, timeout=5.0):
         return CheckResult("TLS Handshake", target, Status.FAIL, f"TLS check failed: {e}", duration_ms=(time.time()-start)*1000)
 
 
-# SQL Server negotiates TLS INSIDE the TDS protocol (PRELOGIN, then TLS records wrapped
-# in TDS packets) unless it is configured for TDS 8.0 strict encryption, so a raw
-# wrap_socket against 1433 fails on most on-prem servers even when their TLS is healthy.
-# check_db_tls speaks just enough TDS to reach the handshake and stops there: no LOGIN7
-# packet is ever sent, so it needs no credential and leaves no failed-login entry on the
-# source. New engines plug in here and in _db_tls_session.
-DB_TLS_ENGINES = {1433: "sqlserver"}
-_DB_DISPLAY = {"sqlserver": "SQL Server"}
+# Database sources negotiate TLS inside their own protocol, so a raw wrap_socket against
+# their port fails even when their TLS is healthy:
+# - SQL Server (1433): PRELOGIN, then TLS records wrapped in TDS packets, unless the
+#   server is configured for TDS 8.0 strict encryption.
+# - PostgreSQL (5432): an 8-byte SSLRequest, a one-byte 'S'/'N' answer, then plain TLS
+#   on the same socket. (PostgreSQL 17 direct TLS still accepts SSLRequest.)
+# check_db_tls speaks just enough of each protocol to reach the handshake and stops there:
+# no login / StartupMessage is ever sent, so it needs no credential and leaves no
+# failed-login entry on the source. New engines plug in here and in _db_tls_session.
+DB_TLS_ENGINES = {1433: "sqlserver", 5432: "postgresql"}
+_DB_DISPLAY = {"sqlserver": "SQL Server", "postgresql": "PostgreSQL"}
+
+# PostgreSQL SSLRequest: length 8, then the magic request code 1234 << 16 | 5679.
+_PG_SSL_REQUEST = struct.pack(">II", 8, 80877103)
 
 
 class _NoTlsOffered(Exception):
@@ -413,6 +419,18 @@ def _tds_tls_handshake(sock, ctx, host):
     return tls
 
 
+def _pg_ssl_request(sock):
+    """Send PostgreSQL's SSLRequest and return the server's one-byte answer: b"S" (TLS
+    handshake follows on this socket) or b"N" (no TLS). A server that predates
+    SSLRequest answers with an ErrorResponse ("E"), which is also "no TLS offered"."""
+    sock.sendall(_PG_SSL_REQUEST)
+    answer = _recv_exact(sock, 1)
+    if answer not in (b"S", b"N", b"E"):
+        raise ConnectionError(f"unexpected answer {answer!r} to PostgreSQL SSLRequest -- "
+                              "is this port really PostgreSQL?")
+    return answer
+
+
 def _db_tls_session(host, port, engine, ctx, timeout):
     """Open a connection, run the engine's TLS negotiation, return (tls_obj, sock).
     Raises _NoTlsOffered when the source declines TLS."""
@@ -422,15 +440,52 @@ def _db_tls_session(host, port, engine, ctx, timeout):
             if _tds_prelogin(sock) == 0x02:  # ENCRYPT_NOT_SUP
                 raise _NoTlsOffered()
             return _tds_tls_handshake(sock, ctx, host), sock
+        if engine == "postgresql":
+            if _pg_ssl_request(sock) != b"S":
+                raise _NoTlsOffered()
+            return ctx.wrap_socket(sock, server_hostname=host), sock
         raise ValueError(f"unknown database engine {engine!r}")
     except BaseException:
         sock.close()
         raise
 
 
+def detect_db_engine(host, port, timeout=5.0):
+    """Identify a database listening on a non-default port by its TLS negotiation alone.
+
+    Tries PostgreSQL's SSLRequest, then SQL Server's PRELOGIN, each on a fresh connection,
+    and returns the first engine whose protocol answers ("postgresql" / "sqlserver"), or
+    None. Neither probe sends a login, so nothing is authenticated or logged as a failed
+    login. Only an unambiguous answer counts: 'S' or 'N' to SSLRequest, a well-formed
+    PRELOGIN response with an ENCRYPTION option.
+    """
+    for engine in ("postgresql", "sqlserver"):
+        try:
+            with socket.create_connection((host, port), timeout=timeout) as sock:
+                if engine == "postgresql":
+                    if _pg_ssl_request(sock) in (b"S", b"N"):
+                        return engine
+                else:
+                    _tds_prelogin(sock)
+                    return engine
+        except Exception:
+            continue
+    return None
+
+
+def _not_reachable(result):
+    """A TLS row that failed before any byte of TLS was exchanged (timeout, refused,
+    DNS): probing the port's protocol would only fail the same way, more slowly."""
+    msg = (result.message or "").lower()
+    return any(k in msg for k in ("timed out", "refused", "no route", "unreachable",
+                                  "name or service not known", "nodename nor servname"))
+
+
 def check_db_tls(host, port, engine=None, timeout=5.0):
-    """Validate the TLS a database source actually negotiates (today: SQL Server),
-    without logging in.
+    """Validate the TLS a database source actually negotiates (SQL Server, PostgreSQL),
+    without logging in. `engine` is a hint for a non-default port ("postgresql" /
+    "sqlserver"); a default port overrides it, and with no hint an unknown port whose
+    plain handshake fails is identified with detect_db_engine.
 
     PASS = handshake completed and the certificate chain + hostname verified.
     WARN = the source offers no TLS, or TLS works but the certificate is not trusted
@@ -439,11 +494,28 @@ def check_db_tls(host, port, engine=None, timeout=5.0):
     """
     start = time.time()
     target = f"{host}:{port}"
-    engine = engine or db_engine_for_port(port)
+    # A default database port decides the engine; otherwise the caller's hint (the engine
+    # the customer named) applies; otherwise the plain handshake runs and, if it fails on
+    # a port that did answer, the port is asked which database protocol it speaks.
+    port_engine = db_engine_for_port(port)
+    hinted = engine if (engine in _DB_DISPLAY and not port_engine) else None
+    engine = port_engine or hinted
     if engine is None:
-        return check_tls(host, port, timeout=timeout)
+        plain = check_tls(host, port, timeout=timeout)
+        if plain.status != Status.FAIL or _not_reachable(plain):
+            return plain
+        detected = detect_db_engine(host, port, timeout=timeout)
+        if detected is None:
+            return plain
+        result = check_db_tls(host, port, engine=detected, timeout=timeout)
+        result.metadata["engine_source"] = "detected"
+        result.metadata["plain_tls_error"] = plain.message
+        result.message += (f" [{_DB_DISPLAY[detected]} identified on non-default port {port}"
+                           " by its TLS negotiation]")
+        return result
     name = _DB_DISPLAY.get(engine, engine)
-    meta = {"engine": engine, "tls_mode": "in_protocol"}
+    meta = {"engine": engine, "tls_mode": "in_protocol",
+            "engine_source": "port" if port_engine else "hint"}
 
     def _ctx(verify):
         ctx = ssl.create_default_context()
@@ -516,6 +588,14 @@ def check_db_tls(host, port, engine=None, timeout=5.0):
                            "TLS versions/ciphers the source allows (TLS 1.2+), and whether a "
                            "firewall or proxy in the path inspects or terminates TLS.")
     except Exception as e:
+        if hinted and not _not_reachable(CheckResult("", "", Status.FAIL, str(e))):
+            # The customer said this is a <engine> source, but the port does not speak
+            # that protocol (a proxy, a TLS-terminating load balancer, the wrong port).
+            plain = check_tls(host, port, timeout=timeout)
+            plain.metadata["hinted_engine"] = engine
+            plain.message += (f" [port {port} did not answer the {name} TLS negotiation "
+                              f"({e}), so a plain TLS handshake was tested instead]")
+            return plain
         return CheckResult("TLS Handshake", target, Status.FAIL,
             f"{name} TLS check failed: {e}", duration_ms=(time.time() - start) * 1000,
             metadata=meta)

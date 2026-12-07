@@ -583,7 +583,7 @@ def _rule_nva_tls_interception(checks):
     if not _has_status(tcp, Status.PASS):
         return None
     # check_db_tls reports a certificate the chain does not trust as WARN (the handshake
-    # itself completed), which is exactly what a re-signing NVA produces on 1433.
+    # itself completed), which is exactly what a re-signing NVA produces on 1433 / 5432.
     if not (_has_status(tls, Status.FAIL) or _db_tls_cert_untrusted(tls)):
         return None
     if routes is None or _meta(routes, "next_hop") != "VirtualAppliance":
@@ -616,6 +616,32 @@ def _db_tls_cert_untrusted(tls):
                 and _meta(tls, "tls_offered") and _meta(tls, "cert_verified") is False)
 
 
+_DB_ENGINE_NAMES = {"sqlserver": "SQL Server", "postgresql": "PostgreSQL"}
+# The client-side setting that turns certificate validation off, per engine: what a
+# customer is tempted to set, and what the prescription steers them away from.
+_DB_NO_VERIFY_SETTING = {"sqlserver": "trustServerCertificate=true",
+                         "postgresql": "sslmode=require; use sslmode=verify-full"}
+_DB_ENABLE_TLS_STEP = {
+    "postgresql": "Enable TLS on the PostgreSQL server: set ssl = on in postgresql.conf "
+                  "with ssl_cert_file / ssl_key_file pointing at the server certificate, "
+                  "then reload the configuration.",
+}
+
+
+_DB_SOURCE_PREREQS = {
+    "sqlserver": "the connection user's permissions, and change tracking or CDC enabled "
+                 "on the database and tables being ingested.",
+    "postgresql": "logical replication (wal_level = logical, and enough "
+                  "max_replication_slots / max_wal_senders), a connection user with the "
+                  "REPLICATION attribute and SELECT on the tables being ingested, and "
+                  "pg_hba.conf entries that admit the gateway's subnet.",
+}
+
+
+def _db_engine_name(tls):
+    return _DB_ENGINE_NAMES.get(_meta(tls, "engine"), "database")
+
+
 def _db_probe_location(tcp):
     """Where the source probes ran, as a sentence fragment, and whether that is the
     classic plane a Lakeflow ingestion gateway uses."""
@@ -635,14 +661,15 @@ def _rule_db_tls_cert_untrusted(checks, context=None):
         return None  # a re-signing NVA in the path: nva_tls_interception owns it
     ctx = context or {}
     lakeflow = bool(ctx.get("lakeflow_source"))
-    engine = {"sqlserver": "SQL Server"}.get(_meta(tls, "engine"), "database")
+    engine = _db_engine_name(tls)
     why = _meta(tls, "verify_error", "") or "certificate verification failed"
     prescription = [
         f"Identify the CA that issued the {engine} server certificate (self-signed, an "
         "internal enterprise CA, or a certificate whose name does not match the hostname "
         "used in the connection).",
         "Supply that CA certificate to the client connection so the certificate can be "
-        "validated, instead of disabling validation (trustServerCertificate=true).",
+        "validated, instead of disabling validation "
+        f"({_DB_NO_VERIFY_SETTING.get(_meta(tls, 'engine'), 'skipping certificate checks')}).",
     ]
     if lakeflow:
         prescription.append(
@@ -678,7 +705,7 @@ def _rule_db_tls_not_offered(checks, context=None):
     if not (_has_status(tls, Status.WARN) and _meta(tls, "tls_mode") == "in_protocol"
             and _meta(tls, "tls_offered") is False):
         return None
-    engine = {"sqlserver": "SQL Server"}.get(_meta(tls, "engine"), "database")
+    engine = _db_engine_name(tls)
     return Diagnosis(
         pattern_id="db_tls_not_offered",
         title=f"{engine} Source Does Not Offer TLS",
@@ -691,8 +718,10 @@ def _rule_db_tls_not_offered(checks, context=None):
         ),
         evidence=[("tls", tls.message)],
         prescription=[
-            f"Enable TLS on the {engine} instance: install a server certificate and turn on "
-            "encryption for client connections, then restart the service.",
+            _DB_ENABLE_TLS_STEP.get(
+                _meta(tls, "engine"),
+                f"Enable TLS on the {engine} instance: install a server certificate and turn "
+                "on encryption for client connections, then restart the service."),
             "Re-run this diagnosis to confirm the source now negotiates TLS.",
         ],
         fix_order=2,
@@ -730,9 +759,8 @@ def _rule_lakeflow_source_path_clean(checks, context=None):
             "this probe verified TLS from the same network, compare the gateway connection's "
             "TLS settings with what the probe saw (protocol and certificate issuer above); if "
             "they match, raise it with Databricks Support and attach this report.",
-            "Otherwise check the source-side prerequisites the connector needs: the "
-            "connection user's permissions, and change tracking or CDC enabled on the "
-            "database and tables being ingested.",
+            "Otherwise check the source-side prerequisites the connector needs: "
+            + _DB_SOURCE_PREREQS.get(_meta(tls, "engine"), _DB_SOURCE_PREREQS["sqlserver"]),
         ],
         follow_up_questions=([] if on_classic else [
             "Re-run on classic compute with a running cluster on the same subnets as the "
