@@ -324,7 +324,8 @@ def check_tls(host, port, timeout=5.0):
 # - SQL Server (1433): PRELOGIN, then TLS records wrapped in TDS packets, unless the
 #   server is configured for TDS 8.0 strict encryption.
 # - PostgreSQL (5432): an 8-byte SSLRequest, a one-byte 'S'/'N' answer, then plain TLS
-#   on the same socket. (PostgreSQL 17 direct TLS still accepts SSLRequest.)
+#   on the same socket. PostgreSQL 17 also accepts a direct TLS handshake but drops the
+#   client afterwards unless it sent ALPN "postgresql"; SSLRequest works on every version.
 # - MySQL / MariaDB (3306): the SERVER speaks first with a greeting whose capability flags
 #   say whether it supports TLS; the client answers with a 32-byte SSLRequest packet, then
 #   plain TLS on the same socket. A server that refuses the client sends an ERR packet
